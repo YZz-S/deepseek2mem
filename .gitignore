@@ -1,0 +1,28 @@
+# ---- 生成产物 / 导出与导入数据（体积大、含个人对话内容，不入库） ----
+mem_out/
+exports/
+*_state.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+*.bak
+.cache/
+
+# ---- 编辑器 / 操作系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

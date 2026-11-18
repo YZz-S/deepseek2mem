@@ -1,0 +1,17 @@
+{
+  "exporter": "ds2m.crawl",
+  "sessions": [
+    {
+      "chat_session_id": "verify-session-7731",
+      "title": "管道验证会话 7731",
+      "updated_at": 1740100000,
+      "created_at": 1740000000,
+      "messages": [
+        { "message_id": "v7731m1", "parent_id": null, "role": "USER", "content": "管道验证问题甲 7731：如何确认导入链路正确？", "create_time": 1740000000 },
+        { "message_id": "v7731m2", "parent_id": "v7731m1", "role": "ASSISTANT", "content": "管道验证回答乙 7731：导入后用 nmem threads show 复核消息条数。", "create_time": 1740000020 },
+        { "message_id": "v7731m3", "parent_id": "v7731m2", "role": "USER", "content": "管道验证问题丙 7731：如果消息条数不对怎么办？", "create_time": 1740000100 },
+        { "message_id": "v7731m4", "parent_id": "v7731m3", "role": "ASSISTANT", "content": "管道验证回答丁 7731：改用 JSON 消息格式导入，Markdown 会被塞成单条消息。", "create_time": 1740000130 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+[
+  {
+    "id": "a1b2c3d4-0001-4000-8000-000000000001",
+    "title": "考研复试英语口语练习",
+    "created_at": 1740000000,
+    "update_time": 1740100000,
+    "model": "deepseek-chat",
+    "current_node": "m4",
+    "mapping": {
+      "root": { "id": "root", "parent_id": null, "message": null },
+      "m1": {
+        "id": "m1", "parent_id": "root",
+        "message": {
+          "author": { "role": "user" },
+          "content": [{ "content_type": "text", "text": "帮我准备考研复试的英文自我介绍，我的专业是计算机。" }],
+          "metadata": { "timestamp": "2025-02-19T08:00:00.000Z" }
+        }
+      },
+      "m2": {
+        "id": "m2", "parent_id": "m1",
+        "message": {
+          "author": { "role": "assistant" },
+          "content": [{ "content_type": "text", "text": "下面是一份 90 秒的英文自我介绍模板：\n\n1. 开场：Good morning, professors...\n2. 专业背景\n3. 研究兴趣" }],
+          "metadata": { "timestamp": "2025-02-19T08:00:20.000Z" }
+        }
+      },
+      "m3": {
+        "id": "m3", "parent_id": "m2",
+        "message": {
+          "author": { "role": "user" },
+          "content": [{ "content_type": "text", "text": "再给几个高频追问和回答思路。" }],
+          "metadata": { "timestamp": "2025-02-19T08:05:00.000Z" }
+        }
+      },
+      "m4": {
+        "id": "m4", "parent_id": "m3",
+        "message": {
+          "author": { "role": "assistant" },
+          "content": [{ "content_type": "text", "text": "1) Why did you choose CS? 2) Your strongest course? 3) Research plan..." }],
+          "metadata": { "timestamp": "2025-02-19T08:05:30.000Z" }
+        }
+      }
+    }
+  },
+  {
+    "id": "a1b2c3d4-0002-4000-8000-000000000002",
+    "title": null,
+    "created_at": 1741000000,
+    "update_time": 1741050000,
+    "current_node": "n2",
+    "mapping": {
+      "root": { "id": "root", "parent_id": null, "message": null },
+      "n1": {
+        "id": "n1", "parent_id": "root",
+        "message": { "author": { "role": "user" }, "content": [{ "content_type": "text", "text": "ROCm 环境下 PyTorch 安装报 HIP error 怎么排查？" }] }
+      },
+      "n2a": {
+        "id": "n2a", "parent_id": "n1",
+        "message": { "author": { "role": "assistant" }, "content": [{ "content_type": "text", "text": "先确认 rocm-smi 与 torch.version.hip 是否匹配。（版本 A）" }] }
+      },
+      "n2b": {
+        "id": "n2b", "parent_id": "n1",
+        "message": { "author": { "role": "assistant" }, "content": [{ "content_type": "text", "text": "建议先看 dmesg 里的 kfd 日志。（版本 B，重新生成）" }] }
+      }
+    }
+  }
+]
