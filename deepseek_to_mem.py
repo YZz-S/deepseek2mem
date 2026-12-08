@@ -849,16 +849,22 @@ def main() -> None:
         sessions = sessions[: args.limit]
 
     out_dir = Path(args.out or (Path(__file__).resolve().parent / "mem_out"))
-    (out_dir / "threads").mkdir(parents=True, exist_ok=True)
-    if args.md:
-        (out_dir / "md").mkdir(exist_ok=True)
+    # --dry-run 必须是零写入：不建目录、不落转换文件、不下载附件
+    write_files = not args.dry_run
+    if write_files:
+        (out_dir / "threads").mkdir(parents=True, exist_ok=True)
+        if args.md:
+            (out_dir / "md").mkdir(exist_ok=True)
 
     attached: list[Path] = []
     if args.attachments:
-        for f in files:
-            if is_deepseek_export(f):
-                attached += extract_attachments(f, out_dir / "attachments")
-        log(f"[附件] 解出 {len(attached)} 个 -> {out_dir/'attachments'}")
+        if not write_files:
+            log("[附件] dry-run：跳过解包")
+        else:
+            for f in files:
+                if is_deepseek_export(f):
+                    attached += extract_attachments(f, out_dir / "attachments")
+            log(f"[附件] 解出 {len(attached)} 个 -> {out_dir/'attachments'}")
 
     plans = []
     for s in sessions:
@@ -868,12 +874,16 @@ def main() -> None:
         key = stable_hash(s["id"], payload["title"], len(payload["messages"]))
         name = f"{slugify(payload['title'], 50)}_{key}.json"
         p = out_dir / "threads" / name
-        p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")  # 无 BOM
-        if args.md:
-            (out_dir / "md" / (p.stem + ".md")).write_text(build_md(s, stamp=args.stamp), encoding="utf-8")
+        if write_files:
+            p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")  # 无 BOM
+            if args.md:
+                (out_dir / "md" / (p.stem + ".md")).write_text(build_md(s, stamp=args.stamp), encoding="utf-8")
         plans.append({"session_id": s["id"], "key": key, "title": payload["title"],
                       "file": p, "messages": len(payload["messages"])})
-    log(f"[转换] {len(plans)} 个会话 -> {out_dir/'threads'}")
+    if write_files:
+        log(f"[转换] {len(plans)} 个会话 -> {out_dir/'threads'}")
+    else:
+        log(f"[转换] {len(plans)} 个会话（dry-run，不写文件）")
     for pl in plans[:5]:
         log(f"   · {pl['title']}  ({pl['messages']} 条)")
     if len(plans) > 5:
