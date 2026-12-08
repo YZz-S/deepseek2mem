@@ -18,7 +18,7 @@ SCRIPT = ROOT / "deepseek_to_mem.py"
 SAMPLES = ROOT / "samples"
 
 
-def run(*args, cwd=None):
+def run(*args, cwd=None, env=None):
     """跑一次 CLI，返回 CompletedProcess（stdout/stderr 用 UTF-8 解出来）。"""
     proc = subprocess.run(
         [sys.executable, str(SCRIPT)] + [str(a) for a in args],
@@ -27,6 +27,7 @@ def run(*args, cwd=None):
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
     )
     return proc
 
@@ -142,6 +143,32 @@ def test_dry_run_writes_nothing(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "dry-run" in proc.stdout
     assert not out.exists()
+
+
+def test_dry_run_does_not_require_nmem(tmp_path):
+    """没装 Mem / PATH 里找不到 nmem 时，--dry-run 也要能跑。"""
+    import os
+
+    env = dict(os.environ)
+    env["PATH"] = str(tmp_path / "empty-bin")   # 制造一个找不到 nmem 的环境
+    env.pop("LOCALAPPDATA", None)
+    out = tmp_path / "dry2"
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--dry-run", "--out", out, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "找不到 nmem" not in (proc.stdout + proc.stderr)
+    assert not out.exists()
+
+
+def test_import_without_nmem_fails_with_hint(tmp_path):
+    """真导入时找不到 nmem 应该直接报错退出，而不是写出半截数据。"""
+    import os
+
+    env = dict(os.environ)
+    env["PATH"] = str(tmp_path / "empty-bin")
+    env.pop("LOCALAPPDATA", None)
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--out", tmp_path / "imp", env=env)
+    assert proc.returncode != 0
+    assert "找不到 nmem" in (proc.stdout + proc.stderr)
 
 
 # --------------------------------------------------------- official zip

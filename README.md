@@ -6,7 +6,7 @@ DeepSeek 不在 Nowledge Mem 浏览器插件的一键剪藏列表里，而逐条
 
 [![CI](https://github.com/YZz-S/deepseek2mem/actions/workflows/ci.yml/badge.svg)](https://github.com/YZz-S/deepseek2mem/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 
 ---
 
@@ -54,7 +54,7 @@ DeepSeek 网页端 ─┬─ 路 A：设置 → 导出所有数据 ────�
 
 ## 环境要求
 
-- Python **3.9+**，零第三方依赖（纯标准库）
+- Python **3.10+**，零第三方依赖（纯标准库）
 - 本机已装 **Nowledge Mem** 且 `nmem` 命令可用（`nmem --help` 能跑）
   - 脚本在 Windows 上会自动找 `%LOCALAPPDATA%\Nowledge Mem\_up_\rust-backend\nmem.exe`；
     其他平台依赖 `PATH`，找不到时用 `--nmem /path/to/nmem` 指定。
@@ -259,7 +259,7 @@ python -m pytest -q
 
 测试是黑盒的：只调 CLI，覆盖三种输入结构、`--inspect` / `--convert` / `--limit` / `--stamp` /
 `--include-think` / `--attachments`，以及 `--dry-run` 的零写入保证。不依赖 `nmem`，没装 Mem 也能跑；
-GitHub Actions 在 Python 3.9 / 3.11 / 3.13 上跑同一套。
+GitHub Actions 在 Python 3.10 / 3.12 / 3.13 上跑同一套。
 
 ## 已知限制
 

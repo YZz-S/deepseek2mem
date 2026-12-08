@@ -755,6 +755,12 @@ def main() -> None:
     if not src.exists():
         die(f"路径不存在：{src}")
 
+    # 真导入前先确认 nmem 可用：fail fast，避免白转换一堆文件才报错。
+    # --dry-run / --convert / --inspect 都不需要本机装 Mem。
+    nmem: list[str] = []
+    if args.do_import and not args.dry_run:
+        nmem = find_nmem(args.nmem) or []
+
     files: list[Path] = []
     ds_export = is_deepseek_export(src)
     if src.is_dir():
@@ -893,7 +899,7 @@ def main() -> None:
         log("[提示] 当前只转换。要写入 Mem 请加 --import。")
         return
 
-    nmem = find_nmem(args.nmem)
+    # --dry-run 只打印计划：不要求本机装了 nmem，也不写任何文件
     state_path = out_dir / "import_state.json"
     state = {} if args.force else (parse_json(state_path.read_text(encoding="utf-8")) or {} if state_path.exists() else {})
     ok = skipped = failed = 0
