@@ -46,7 +46,7 @@ DeepSeek 网页端 ─┬─ 路 A：设置 → 导出所有数据 ────�
 | `deepseek_to_mem.py` | 主程序：解析导出文件 → 每个会话一份 Mem 可识别的 JSON → 调 `nmem` 写库 |
 | `ds_export_browser.js` | 贴在 `chat.deepseek.com` 浏览器控制台里的取数脚本（备用路径） |
 | `stamp_existing.py` | 给**已经导入**的会话补一条「会话时间」记录（不删除、不重导） |
-| `run_import.ps1` | Windows 便捷入口：自动找下载目录里的 DeepSeek 导出文件，跑 inspect / import |
+| `run_import.ps1` | Windows 便捷入口：`-Mode inspect` 自动找下载目录里的 DeepSeek 导出文件（只读）；`convert` / `import` 必须用 `-File` 显式指定文件 |
 | `samples/` | 合成样例（三种输入结构），可用来空跑自检 |
 | `tests/` | 黑盒 CLI 测试，`python -m pytest -q`，不需要装 Mem |
 
@@ -104,11 +104,11 @@ python deepseek_to_mem.py <导出文件> --import --limit 3
 python deepseek_to_mem.py <导出文件> --import --stamp --library
 ```
 
-Windows 上还有便捷入口，会自动在下载目录里找最新的 DeepSeek 导出文件：
+Windows 上还有便捷入口：`-Mode inspect` 会自动在下载目录里找最新的 DeepSeek 导出文件（只读预览）；`convert` / `import` 会写入，必须用 `-File` 显式指定文件：
 
 ```powershell
 .\run_import.ps1 -Mode inspect
-.\run_import.ps1 -Mode import
+.\run_import.ps1 -Mode import -File "D:\exports\deepseek_crawl_2026-11-17.json"
 ```
 
 导入后核验：
