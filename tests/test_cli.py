@@ -450,6 +450,567 @@ def test_official_export_zip_declared_member_size_over_cap_rejected(tmp_path):
     assert not out.exists()
 
 
+# --------------------------------------------------------------- precheck
+
+def _fake_nmem(tmp_path: Path) -> tuple[Path, Path]:
+    """造一个可控的假 nmem：把调用记进日志，按 FAKE_NMEM_MODE 决定 search 结果。"""
+    log = tmp_path / "nmem_calls.log"
+    stub = tmp_path / "fake_nmem"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(log)!r}\n"
+        "args = sys.argv[1:]\n"
+        "with open(LOG, 'a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(args) + '\\n')\n"
+        "mode = os.environ.get('FAKE_NMEM_MODE', 'absent')\n"
+        "if args[:2] == ['threads', 'search']:\n"
+        "    title = args[2] if len(args) > 2 else ''\n"
+        "    if mode == 'fail':\n"
+        "        print('backend error', file=sys.stderr)\n"
+        "        sys.exit(2)\n"
+        "    if mode == 'garbage':\n"
+        "        print('not json')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'error_json':\n"
+        "        print(json.dumps({'error': 'db unavailable'}))\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'exists':\n"
+        "        print(json.dumps({'threads': [{'title': title}]}))\n"
+        "        sys.exit(0)\n"
+        "    print(json.dumps({'threads': []}))\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['threads', 'import']:\n"
+        "    print(json.dumps({'results': [{'thread_id': 't-1', 'messages_added': 2, 'message_count': 2}]}))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub, log
+
+
+@pytest.mark.parametrize("mode", ["fail", "garbage", "error_json"])
+def test_precheck_unknown_blocks_import(tmp_path, mode):
+    """搜索失败/不可解析/带内报错时 precheck 必须 fail closed，不能当成「不存在」直接导入。"""
+    import os
+
+    stub, log = _fake_nmem(tmp_path)
+    env = dict(os.environ)
+    env["FAKE_NMEM_MODE"] = mode
+    out = tmp_path / "out"
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--precheck", "--limit", "1",
+               "--out", out, "--nmem", stub, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("threads search ") for line in calls)
+    assert not any(line.startswith("threads import ") for line in calls), calls
+    assert "precheck" in proc.stdout
+    state = json.loads((out / "import_state.json").read_text(encoding="utf-8"))
+    assert state == {}
+
+
+def test_precheck_unknown_allows_explicit_force(tmp_path):
+    """用户显式 --force 时，precheck 不可用会告警但不会挡住导入。"""
+    import os
+
+    stub, log = _fake_nmem(tmp_path)
+    env = dict(os.environ)
+    env["FAKE_NMEM_MODE"] = "fail"
+    out = tmp_path / "out"
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--precheck", "--force", "--limit", "1",
+               "--out", out, "--nmem", stub, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("threads import ") for line in calls), calls
+    assert "precheck 无法确认" in proc.stdout and "--force 继续导入" in proc.stdout
+
+
+def test_precheck_confirmed_exists_is_skipped(tmp_path):
+    """确认同名 Thread 已存在时仍然跳过导入。"""
+    import os
+
+    stub, log = _fake_nmem(tmp_path)
+    env = dict(os.environ)
+    env["FAKE_NMEM_MODE"] = "exists"
+    out = tmp_path / "out"
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--precheck", "--limit", "1",
+               "--out", out, "--nmem", stub, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert not any(line.startswith("threads import ") for line in calls), calls
+    assert "已存在，跳过" in proc.stdout
+    state = json.loads((out / "import_state.json").read_text(encoding="utf-8"))
+    assert list(state.values())[0]["status"] == "exists"
+
+
+def test_precheck_confirmed_absent_imports(tmp_path):
+    """确认不存在（空结果列表）时仍然正常导入。"""
+    import os
+
+    stub, log = _fake_nmem(tmp_path)
+    env = dict(os.environ)
+    env["FAKE_NMEM_MODE"] = "absent"
+    out = tmp_path / "out"
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--precheck", "--limit", "1",
+               "--out", out, "--nmem", stub, env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("threads import ") for line in calls), calls
+    state = json.loads((out / "import_state.json").read_text(encoding="utf-8"))
+    assert list(state.values())[0]["status"] == "ok"
+
+
+# ------------------------------------------------- chunked continuation
+
+def _make_fake_nmem(tmp_path: Path) -> Path:
+    """造一个假的 nmem：记录每次调用，可让指定 part 的 append 失败。"""
+    script = tmp_path / "fake_nmem_chunk.py"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_NMEM_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+if args[:2] == ["threads", "search"]:
+    title = args[2] if len(args) > 2 else ""
+    print(json.dumps({{"threads": [{{"title": title}}]}}))
+elif args[:2] == ["threads", "import"]:
+    path = args[args.index("--file") + 1]
+    n = len(json.load(open(path, encoding="utf-8"))["messages"])
+    print(json.dumps({{"results": [{{"thread_id": "tid-1", "messages_added": n, "message_count": n}}]}}))
+elif args[:2] == ["threads", "append"]:
+    path = args[args.index("--file") + 1]
+    fail_part = os.environ.get("FAKE_NMEM_FAIL_PART", "")
+    if fail_part and fail_part in path:
+        print("append exploded " + path, file=sys.stderr)
+        sys.exit(1)
+    n = len(json.load(open(path, encoding="utf-8"))["messages"])
+    print(json.dumps({{"messages_added": n}}))
+else:
+    print(json.dumps({{}}))
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _chunk_session_src(tmp_path: Path) -> Path:
+    """5 条消息，配合 --chunk-size 2 会切成 3 批（首批 + 2 个续传批）。"""
+    src = tmp_path / "chunked.json"
+    crafted = {
+        "sessions": [{
+            "chat_session_id": "chunk-1",
+            "title": "chunked session",
+            "messages": [
+                {"message_id": f"m{i}", "role": "USER" if i % 2 == 0 else "ASSISTANT",
+                 "content": f"chunk message {i}"}
+                for i in range(5)
+            ],
+        }]
+    }
+    src.write_text(json.dumps(crafted, ensure_ascii=False), encoding="utf-8")
+    return src
+
+
+def _nmem_env(tmp_path: Path, fail_part: str = ""):
+    import os
+
+    env = dict(os.environ)
+    env["FAKE_NMEM_LOG"] = str(tmp_path / "nmem_calls_chunk.log")
+    if fail_part:
+        env["FAKE_NMEM_FAIL_PART"] = fail_part
+    else:
+        env.pop("FAKE_NMEM_FAIL_PART", None)
+    return env
+
+
+def _import_calls(tmp_path: Path) -> list:
+    log = tmp_path / "nmem_calls_chunk.log"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+            if json.loads(line)[:2] == ["threads", "import"]]
+
+
+@pytest.mark.parametrize("fail_marker,failed_batch", [("_part02", 2), ("_part03", 3)])
+def test_chunk_continuation_failure_records_partial_and_retries(tmp_path, fail_marker, failed_batch):
+    """续传任一批失败都必须记 partial、算失败，并在下次运行重试（不是当成功跳过）。"""
+    src = _chunk_session_src(tmp_path)
+    nmem = _make_fake_nmem(tmp_path)
+    out = tmp_path / "out"
+    common = [src, "--import", "--nmem", nmem, "--chunk-size", 2, "--delay", 0, "--out", out]
+
+    proc = run(*common, env=_nmem_env(tmp_path, fail_part=fail_marker))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "部分导入" in proc.stdout
+    assert "失败批次" in proc.stdout
+    assert "完成：导入 0 · 跳过 0 · 失败 1" in proc.stdout
+    state_path = out / "import_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    entry = next(iter(state.values()))
+    assert entry["status"] == "partial"
+    assert entry["failed_parts"] == [failed_batch]
+    assert entry["thread_id"] == "tid-1"
+
+    # 第二次运行（无失败，且带 --precheck）：partial 不能被 precheck 的「已存在」挡掉，
+    # 必须重新 import 并转为 ok。
+    proc2 = run(*(common + ["--precheck"]), env=_nmem_env(tmp_path))
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "完成：导入 1 · 跳过 0 · 失败 0" in proc2.stdout
+    assert len(_import_calls(tmp_path)) == 2
+    entry2 = next(iter(json.loads(state_path.read_text(encoding="utf-8")).values()))
+    assert entry2["status"] == "ok"
+    assert "failed_parts" not in entry2
+
+
+def test_chunk_continuation_all_success_records_ok_and_is_skipped(tmp_path):
+    """没有续传失败时仍记 ok，下次运行照旧跳过，不回归。"""
+    src = _chunk_session_src(tmp_path)
+    nmem = _make_fake_nmem(tmp_path)
+    out = tmp_path / "out"
+    common = [src, "--import", "--nmem", nmem, "--chunk-size", 2, "--delay", 0, "--out", out]
+
+    proc = run(*common, env=_nmem_env(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "完成：导入 1 · 跳过 0 · 失败 0" in proc.stdout
+    entry = next(iter(json.loads((out / "import_state.json").read_text(encoding="utf-8")).values()))
+    assert entry["status"] == "ok"
+    assert len(_import_calls(tmp_path)) == 1
+
+    proc2 = run(*common, env=_nmem_env(tmp_path))
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "完成：导入 0 · 跳过 1 · 失败 0" in proc2.stdout
+    assert len(_import_calls(tmp_path)) == 1
+
+
+# ------------------------------------------------------------- recursion depth
+
+def test_deep_parent_chain_converts_without_recursion_error(tmp_path):
+    """A 5,000-link message chain must not crash the importer (was RecursionError)."""
+    n = 5000
+    crafted = {
+        "sessions": [{
+            "chat_session_id": "chain-1",
+            "title": "deep chain",
+            "messages": [
+                {"message_id": f"m{i}", "parent_message_id": ("" if i == 0 else f"m{i - 1}"),
+                 "role": "user" if i % 2 == 0 else "assistant",
+                 "content": f"chain message {i}", "created_at": 1800000000 + i}
+                for i in range(n)
+            ],
+        }]
+    }
+    src = tmp_path / "chain.json"
+    src.write_text(json.dumps(crafted, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "out"
+    proc = run(src, "--convert", "--out", out)
+    assert proc.returncode == 0, proc.stderr
+    assert "Traceback (most recent call last)" not in proc.stderr
+    msgs = read_threads(out)[0]["messages"]
+    assert len(msgs) == n + 1
+    assert any(f"chain message {n - 1}" in m["content"] for m in msgs)
+
+
+def test_deep_chain_in_mapping_and_official_zip_converts(tmp_path):
+    """messages_from_mapping and order_tree walkers must not recurse per link."""
+    n = 5000
+    mapping = {
+        f"n{i}": {
+            "id": f"n{i}",
+            "parent_id": None if i == 0 else f"n{i - 1}",
+            "message": {
+                "author": {"role": "user" if i % 2 == 0 else "assistant"},
+                "content": [{"content_type": "text", "text": f"map message {i}"}],
+                "metadata": {"timestamp": 1800000000 + i},
+            },
+        }
+        for i in range(n)
+    }
+    src = tmp_path / "mapping_chain.json"
+    src.write_text(json.dumps([{"id": "map-chain", "title": "mapping chain", "mapping": mapping}]),
+                   encoding="utf-8")
+    out = tmp_path / "out"
+    proc = run(src, "--convert", "--out", out)
+    assert proc.returncode == 0, proc.stderr
+    msgs = read_threads(out)[0]["messages"]
+    assert len(msgs) == n + 1
+    assert any(f"map message {n - 1}" in m["content"] for m in msgs)
+
+    session = {
+        "id": "zip-chain",
+        "title": "zip chain",
+        "current_message_id": f"m{n - 1}",
+        "inserted_at": "2026-09-14T16:29:55.165Z",
+        "updated_at": "2026-09-14T16:35:00.000Z",
+        "messages": [
+            {"id": f"m{i}", "parent_id": None if i == 0 else f"m{i - 1}",
+             "role": "USER" if i % 2 == 0 else "ASSISTANT", "status": "FINISHED",
+             "inserted_at": f"2026-09-14T16:{i // 60 % 60:02d}:{i % 60:02d}.000Z",
+             "fragments": [{"type": "REQUEST" if i % 2 == 0 else "RESPONSE",
+                            "content": f"zip message {i}"}]}
+            for i in range(n)
+        ],
+    }
+    zp = tmp_path / "zip_chain.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"export_format_version": 3}))
+        zf.writestr("chat_sessions/zip-chain.json", json.dumps(session, ensure_ascii=False))
+    out2 = tmp_path / "out2"
+    proc = run(zp, "--convert", "--out", out2)
+    assert proc.returncode == 0, proc.stderr
+    msgs = read_threads(out2)[0]["messages"]
+    assert len(msgs) == n + 1
+    assert any(f"zip message {n - 1}" in m["content"] for m in msgs)
+
+
+def test_deeply_nested_content_object_is_extracted(tmp_path):
+    """extract_content must not recurse once per nesting level."""
+    deep = {"text": "innermost payload"}
+    for _ in range(4000):
+        deep = {"message": deep}
+    crafted = [{"message_id": "n1", "role": "user", "answer": deep}]
+    src = tmp_path / "nest.json"
+    src.write_text(json.dumps(crafted, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "out"
+    proc = run(src, "--convert", "--out", out)
+    assert proc.returncode == 0, proc.stderr
+    body = "\n".join(m["content"] for m in read_threads(out)[0]["messages"])
+    assert "innermost payload" in body
+
+
+def test_too_deep_json_reports_clean_error(tmp_path):
+    """A JSON document nested past the parser limit fails cleanly, no traceback."""
+    src = tmp_path / "too_deep.json"
+    src.write_text("[" * 150000 + "1" + "]" * 150000, encoding="utf-8")
+    proc = run(src, "--convert", "--out", tmp_path / "out")
+    assert proc.returncode != 0
+    assert "Traceback (most recent call last)" not in (proc.stdout + proc.stderr)
+    assert "不是有效 JSON" in (proc.stdout + proc.stderr)
+
+
+# --------------------------------------------------- export package contract
+
+def _official_session(sid: str, title: str, text: str) -> dict:
+    return {
+        "id": sid,
+        "title": title,
+        "pinned": False,
+        "inserted_at": "2026-09-14T16:29:55.165Z",
+        "updated_at": "2026-09-14T16:35:00.000Z",
+        "messages": [
+            {
+                "id": "m1",
+                "parent_id": None,
+                "role": "USER",
+                "status": "FINISHED",
+                "inserted_at": "2026-09-14T16:29:55.165Z",
+                "fragments": [{"type": "REQUEST", "content": text}],
+            }
+        ],
+    }
+
+
+def test_export_dir_without_manifest_is_rejected(tmp_path):
+    """A chat_sessions/ directory with no manifest.json is not an official package."""
+    pkg = tmp_path / "forged_export"
+    (pkg / "chat_sessions").mkdir(parents=True)
+    (pkg / "chat_sessions" / "other.json").write_text(
+        json.dumps(_official_session("other-1", "other", "OTHER-CONTENT"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    proc = run(pkg, "--convert", "--out", out)
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "manifest.json" in combined
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [None, {}, {"export_format_version": 2}, {"export_format_version": "3"}, []],
+)
+def test_export_zip_with_missing_or_invalid_manifest_is_rejected(tmp_path, manifest):
+    """Alternate malicious representations: no manifest, wrong version/type, non-object."""
+    zp = tmp_path / "bad_manifest.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        if manifest is not None:
+            zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr(
+            "chat_sessions/x.json",
+            json.dumps(_official_session("x-1", "x", "BAD-MANIFEST-CONTENT"), ensure_ascii=False),
+        )
+    out = tmp_path / "out"
+    proc = run(zp, "--convert", "--out", out)
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "manifest.json" in combined
+    assert not out.exists()
+
+
+def test_export_sessions_without_id_or_nonempty_messages_are_skipped(tmp_path):
+    """Session records missing id or carrying an empty messages list are unusable."""
+    zp = tmp_path / "mixed.zip"
+    good = _official_session("good-1", "good", "GOOD-CONTENT")
+    empty = _official_session("empty-1", "empty", "EMPTY-CONTENT")
+    empty["messages"] = []
+    noid = _official_session("noid-1", "noid", "NOID-CONTENT")
+    del noid["id"]
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("manifest.json", json.dumps({"export_format_version": 3}))
+        zf.writestr("chat_sessions/good.json", json.dumps(good, ensure_ascii=False))
+        zf.writestr("chat_sessions/empty.json", json.dumps(empty, ensure_ascii=False))
+        zf.writestr("chat_sessions/noid.json", json.dumps(noid, ensure_ascii=False))
+    out = tmp_path / "out"
+    proc = run(zp, "--convert", "--out", out)
+    assert proc.returncode == 0, proc.stderr
+    threads = read_threads(out)
+    assert len(threads) == 1
+    raw = json.dumps(threads, ensure_ascii=False)
+    assert "GOOD-CONTENT" in raw
+    assert "EMPTY-CONTENT" not in raw and "NOID-CONTENT" not in raw
+    assert "无效会话记录" in proc.stdout
+
+
+def test_valid_extracted_export_dir_still_converts_with_attachments(tmp_path):
+    """A genuine extracted export package still passes the gate and extracts attachments."""
+    pkg = tmp_path / "export_dir"
+    (pkg / "chat_sessions" / "dir-1_files").mkdir(parents=True)
+    (pkg / "manifest.json").write_text(json.dumps({"export_format_version": 3}), encoding="utf-8")
+    (pkg / "chat_sessions" / "dir-1.json").write_text(
+        json.dumps(_official_session("dir-1", "dir sample", "DIR-CONTENT"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (pkg / "chat_sessions" / "dir-1_files" / "pic.png").write_bytes(b"png")
+    out = tmp_path / "out"
+    proc = run(pkg, "--convert", "--attachments", "--out", out)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "官方导出包" in proc.stdout
+    assert len(read_threads(out)) == 1
+    assert (out / "attachments" / "pic.png").exists()
+
+
+def test_nested_chat_sessions_decoy_is_not_loaded_from_export_dir(tmp_path):
+    """Only the package-root chat_sessions/ directory is read for a valid package."""
+    pkg = tmp_path / "export_dir"
+    (pkg / "chat_sessions").mkdir(parents=True)
+    (pkg / "manifest.json").write_text(json.dumps({"export_format_version": 3}), encoding="utf-8")
+    (pkg / "chat_sessions" / "real.json").write_text(
+        json.dumps(_official_session("real", "real", "REAL-CONTENT"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    decoy = pkg / "decoy" / "chat_sessions"
+    decoy.mkdir(parents=True)
+    (decoy / "evil.json").write_text(
+        json.dumps(_official_session("evil", "evil", "DECOY-CONTENT"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    proc = run(pkg, "--convert", "--out", out)
+    assert proc.returncode == 0, proc.stderr
+    threads = read_threads(out)
+    assert len(threads) == 1
+    raw = json.dumps(threads, ensure_ascii=False)
+    assert "REAL-CONTENT" in raw and "DECOY-CONTENT" not in raw
+
+
+def test_stamp_existing_rejects_dir_without_manifest(tmp_path):
+    pkg = tmp_path / "forged_export"
+    (pkg / "chat_sessions").mkdir(parents=True)
+    (pkg / "chat_sessions" / "other.json").write_text(
+        json.dumps(_official_session("other-1", "other", "x"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "import_state.json").write_text(
+        json.dumps({"k": {"thread_id": "t1", "status": "ok"}}), encoding="utf-8"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "stamp_existing.py"), str(pkg), "--out", str(out), "--dry-run"],
+        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert proc.returncode != 0
+    assert "manifest.json" in (proc.stdout + proc.stderr)
+
+
+# ------------------------------------------------------- import state resilience
+
+def _state_stub_nmem(tmp_path: Path) -> Path:
+    stub = tmp_path / "nmem_state_stub.py"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['threads', 'import']:\n"
+        "    print(json.dumps({'results': [{'thread_id': 'tid-1', 'messages_added': 3, 'message_count': 3}]}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({'threads': []}))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+@pytest.mark.parametrize("bad_state", [
+    b'{"abc": {"status": "ok"}, "trunc',
+    b"",
+    b"[]",
+    b'"just a string"',
+    b"\xff\xfe\x00",
+])
+def test_corrupt_import_state_aborts_instead_of_restarting(tmp_path, bad_state):
+    """An existing unreadable or non-object import_state.json must abort, not reset to {}."""
+    out = tmp_path / "out"
+    out.mkdir()
+    state_path = out / "import_state.json"
+    state_path.write_bytes(bad_state)
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--dry-run", "--out", out)
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "进度记录" in (proc.stdout + proc.stderr)
+    assert state_path.read_bytes() == bad_state
+    assert not (out / "threads").exists()
+
+
+def test_corrupt_import_state_override_requires_explicit_force(tmp_path):
+    """--force is the documented opt-in for ignoring a corrupt state file."""
+    out = tmp_path / "out"
+    out.mkdir()
+    state_path = out / "import_state.json"
+    state_path.write_bytes(b"{broken")
+    proc = run(SAMPLES / "sample_crawl_style.json", "--import", "--dry-run", "--force", "--out", out)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert state_path.read_bytes() == b"{broken"
+
+
+def test_import_state_write_is_atomic_and_keeps_previous_backup(tmp_path):
+    """State replacement leaves a parseable previous copy and no leftover temp file."""
+    stub = _state_stub_nmem(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    prior = {"old-key": {"title": "old", "status": "ok"}}
+    (out / "import_state.json").write_text(json.dumps(prior), encoding="utf-8")
+    common = [SAMPLES / "sample_crawl_style.json", "--import", "--limit", "1", "--delay", "0",
+              "--out", out, "--nmem", stub]
+
+    proc = run(*common)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    state = json.loads((out / "import_state.json").read_text(encoding="utf-8"))
+    assert "old-key" in state and len(state) == 2
+    backup = out / "import_state.json.bak"
+    assert json.loads(backup.read_text(encoding="utf-8")) == prior
+    assert not list(out.glob(".import_state.json.*.tmp"))
+
+    proc2 = run(*common)
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "跳过 1" in proc2.stdout
+    assert json.loads(backup.read_text(encoding="utf-8")) == state
+    assert json.loads((out / "import_state.json").read_text(encoding="utf-8")) == state
+    assert not list(out.glob(".import_state.json.*.tmp"))
+
+
 # ------------------------------------------------------------- 异常路径
 
 def test_missing_path_fails_cleanly(tmp_path):

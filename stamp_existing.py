@@ -7,10 +7,11 @@
     会话时间 2026-06-18 14:22 → 2026-06-18 14:23 · 来源 DeepSeek
 
 为什么能对上：导入时每个会话的标识是
-    stable_hash(会话id, 标题, 消息条数)
-它被记在 mem_out/import_state.json 里（连同 Mem 返回的 thread_id）。
-本脚本用同一份导出包重算这个标识，于是能精确找到每个 thread，
-只追加时间，不碰正文，也不影响你库里其它来源的数据。
+    stable_hash(会话id, 标题, 消息条数, 内容摘要)
+它被记在 mem_out/import_state.json 里（连同 Mem 返回的 thread_id 和
+payload_digest 内容摘要）。本脚本用同一份导出包重算标识与内容摘要，
+只有内容摘要也对得上（旧版记录则以 out/threads 里当时写入的正文核对）
+才会追加时间，避免把时间写进另一个内容不同的 thread。
 
 重复运行安全：
   - 已补过的会话记在 mem_out/stamp_state.json，第二次跑会跳过；
@@ -46,6 +47,30 @@ def load_json(path: Path, default):
     return default if data is None else data
 
 
+def object_entries(data: dict) -> tuple[dict, int]:
+    """只保留 dict 值的条目：后续流程默认每条记录都是对象。"""
+    good = {k: v for k, v in data.items() if isinstance(v, dict)}
+    return good, len(data) - len(good)
+
+
+def valid_thread_id(value) -> bool:
+    """Thread id 要作为 argv 传给 nmem：拒绝控制字符、选项样式和超长值。"""
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and not value.startswith("-")
+        and len(value) <= 256
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    )
+
+
+def write_state(path: Path, data: dict) -> None:
+    """原子写入进度；surrogate 字符转义后落盘，避免中途崩溃留下半截 JSON。"""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8", "backslashreplace"))
+    tmp.replace(path)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="给已导入的 DeepSeek 会话追加「会话时间」记录")
     ap.add_argument("path", help="当初导入用的 DeepSeek 导出包（zip 或目录）")
@@ -73,6 +98,13 @@ def main() -> None:
     if not isinstance(done, dict):
         done = {}
 
+    state, state_bad = object_entries(state)
+    done, done_bad = object_entries(done)
+    malformed = state_bad + done_bad
+    if malformed:
+        log(f"[warn] 状态文件里的非对象条目 {malformed} 条已跳过"
+            f"（import_state {state_bad} · stamp_state {done_bad}）")
+
     # ---- 用与导入时完全相同的参数重建会话，才能算出同一个标识 ----
     files = [src] if d2m.is_deepseek_export(src) else [
         f for f in sorted(src.rglob("*")) if f.is_file() and d2m.is_deepseek_export(f)
@@ -95,9 +127,10 @@ def main() -> None:
         payload = d2m.build_json_payload(s, stamp=False)
         if not payload["messages"]:
             continue
-        key = d2m.stable_hash(s["id"], payload["title"], len(payload["messages"]))
-        rec = state.get(key)
-        if not rec or not rec.get("thread_id"):
+        key, rec = d2m.state_record_for(state, out_dir, s["id"], payload["title"],
+                                        len(payload["messages"]), d2m.payload_digest(payload))
+        tid = rec.get("thread_id") if isinstance(rec, dict) else None
+        if not key or not valid_thread_id(tid):
             unmatched += 1
             continue
         if key in done and done[key].get("status") == "ok":
@@ -106,7 +139,7 @@ def main() -> None:
         if not when:
             no_time += 1
             continue
-        todo.append({"key": key, "thread_id": rec["thread_id"], "title": payload["title"],
+        todo.append({"key": key, "thread_id": tid, "title": payload["title"],
                      "messages": len(payload["messages"]), "when": when})
 
     if args.limit:
@@ -147,13 +180,13 @@ def main() -> None:
                               "error": (err or out or f"rc={rc}")[:300]}
             log(f"   失败 {t['thread_id']}: {(err or out)[:200]}")
 
+        write_state(stamp_state_path, done)
         if i % 25 == 0 or i == len(todo):
-            stamp_state_path.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
             log(f"   进度 {i}/{len(todo)} · 成功 {ok} · 失败 {failed}")
         if args.delay:
             time.sleep(args.delay)
 
-    stamp_state_path.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
+    write_state(stamp_state_path, done)
     log(f"完成：补时间成功 {ok} · 失败 {failed} · 进度记录 {stamp_state_path}")
 
 
