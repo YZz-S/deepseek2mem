@@ -93,6 +93,23 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def clean_text(text):
+    """折掉 json.loads 可能带出的孤立代理字符（lone surrogate），避免任何 UTF-8 写/打印崩溃。"""
+    if not isinstance(text, str):
+        return text
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def sanitize_sessions(sessions):
+    for sess in sessions:
+        if isinstance(sess.get("title"), str):
+            sess["title"] = clean_text(sess["title"])
+        for msg in sess.get("messages") or []:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                msg["content"] = clean_text(msg["content"])
+    return sessions
+
+
 def die(msg: str) -> None:
     print(f"[错误] {msg}", file=sys.stderr, flush=True)
     sys.exit(1)
@@ -121,7 +138,10 @@ def payload_digest(payload: dict) -> str:
         {"title": payload.get("title") or "", "messages": msgs},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    # Lone surrogates from crafted exports ("\\ud800") survive json.loads but
+    # are not encodable as strict UTF-8; backslashreplace keeps their bytes
+    # stable while ordinary text (no surrogates) digests exactly as before.
+    return hashlib.sha256(canonical.encode("utf-8", "backslashreplace")).hexdigest()
 
 
 def slugify(text: str, limit: int = 44) -> str:
@@ -692,7 +712,7 @@ def normalize_deepseek_export(records: list, *, include_think: bool, include_too
             "meta": {"created_at": d.get("inserted_at"), "updated_at": d.get("updated_at"),
                      "pinned": d.get("pinned")},
         })
-    return sessions
+    return sanitize_sessions(sessions)
 
 
 # ------------------------------------------------------------ conversations
@@ -845,7 +865,7 @@ def normalize(payload, kind: str) -> list:
                 "messages": order_tree(msgs),
                 "meta": {k: rec[k] for k in ("updated_at", "created_at", "model_type", "pinned") if k in rec},
             })
-        return sessions
+        return sanitize_sessions(sessions)
 
     if kind in ("chatgpt_conversations", "single_thread"):
         for rec in payload:
@@ -877,7 +897,7 @@ def normalize(payload, kind: str) -> list:
                 "messages": msgs,
                 "meta": {k: rec[k] for k in ("created_at", "updated_at", "update_time", "model", "model_type") if k in rec},
             })
-        return sessions
+        return sanitize_sessions(sessions)
 
     if kind == "flat_messages":
         grouped = {}
@@ -921,7 +941,7 @@ def normalize(payload, kind: str) -> list:
             s["messages"] = order_tree(s["messages"])
         return list(grouped.values())
 
-    return sessions
+    return sanitize_sessions(sessions)
 
 
 # ------------------------------------------------------------------- render

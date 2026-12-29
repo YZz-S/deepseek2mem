@@ -1023,3 +1023,25 @@ def test_help_runs():
     proc = run("--help")
     assert proc.returncode == 0
     assert "--inspect" in proc.stdout
+
+def test_lone_surrogate_export_is_digested_not_crashing(tmp_path):
+    """Crafted export with an unpaired surrogate must not abort conversion/stamping."""
+    sample = json.loads((SAMPLES / "sample_crawl_style.json").read_text(encoding="utf-8"))
+    sample["sessions"] = sample["sessions"][:1]
+    session = sample["sessions"][0]
+    session["title"] = "\ud800 crafted title"
+    for m in session.get("messages") or []:
+        if isinstance(m.get("content"), str):
+            m["content"] = "\udfff " + m["content"]
+    crafted = tmp_path / "surrogate_export.json"
+    crafted.write_text(json.dumps(sample, ensure_ascii=True), encoding="utf-8")
+    out = tmp_path / "out"
+    proc = run(crafted, "--import", "--dry-run", "--out", out)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "UnicodeEncodeError" not in (proc.stdout + proc.stderr)
+    assert not out.exists()
+
+    # the same payload also stamps/converts without a traceback
+    proc2 = run(crafted, "--convert", "--stamp", "--out", out)
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "UnicodeEncodeError" not in (proc2.stdout + proc2.stderr)
